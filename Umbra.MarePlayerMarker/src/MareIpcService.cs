@@ -16,11 +16,20 @@ internal sealed class MareIpcService : IDisposable
     private readonly IPluginLog _logger;
     private readonly IObjectTable _objectTable;
     private ICallGateSubscriber<List<nint>>? _getHandledAddresses;
+    private readonly Dictionary<nint, AddressBinding> _addressBindings = [];
 	private bool _isInitialized;
 	private DateTime _nextInitAttemptUtc = DateTime.MinValue;
 	private DateTime _lastWarnLogTime = DateTime.MinValue;
 	private readonly TimeSpan _warnLogInterval = TimeSpan.FromSeconds(5);
 	private readonly TimeSpan _initRetryInterval = TimeSpan.FromSeconds(5);
+
+    private sealed class AddressBinding
+    {
+        public ulong GameObjectId { get; set; }
+        public string StableKey { get; set; } = string.Empty;
+        public string DisplayName { get; set; } = string.Empty;
+        public bool IsQuarantined { get; set; }
+    }
 
     public MareIpcService(
         IPluginLog logger,
@@ -81,7 +90,7 @@ internal sealed class MareIpcService : IDisposable
         }
 
         try {
-            var handledAddresses = _getHandledAddresses!.InvokeFunc();
+            var handledAddresses = GetHandledAddressSet();
             var result = new List<IGameObject>();
             var localPlayer = _objectTable.LocalPlayer;
 
@@ -92,7 +101,8 @@ internal sealed class MareIpcService : IDisposable
                     continue;
                 }
                 
-                if (handledAddresses.Contains((nint)player.Address)) {
+                var address = (nint)player.Address;
+                if (handledAddresses.Contains(address) && TryAcceptHandledPlayer(address, player)) {
                     result.Add(player);
                 }
             }
@@ -129,8 +139,9 @@ internal sealed class MareIpcService : IDisposable
                 return false;
             }
             
-            var handledAddresses = _getHandledAddresses!.InvokeFunc();
-            return handledAddresses.Contains((nint)player.Address);
+            var address = (nint)player.Address;
+            var handledAddresses = GetHandledAddressSet();
+            return handledAddresses.Contains(address) && TryAcceptHandledPlayer(address, player);
         }
 		catch (Dalamud.Plugin.Ipc.Exceptions.IpcNotReadyError) {
 			_isInitialized = false;
@@ -142,6 +153,85 @@ internal sealed class MareIpcService : IDisposable
             _logger.Error(ex, "Failed to check if player is synced with Lightless");
             return false;
         }
+    }
+
+    private HashSet<nint> GetHandledAddressSet()
+    {
+        var handledAddresses = _getHandledAddresses!.InvokeFunc();
+        var handledAddressSet = new HashSet<nint>();
+
+        foreach (var address in handledAddresses) {
+            if (address != nint.Zero) {
+                handledAddressSet.Add(address);
+            }
+        }
+
+        PruneAddressBindings(handledAddressSet);
+        return handledAddressSet;
+    }
+
+    private void PruneAddressBindings(HashSet<nint> handledAddresses)
+    {
+        var staleAddresses = new List<nint>();
+
+        foreach (var address in _addressBindings.Keys) {
+            if (!handledAddresses.Contains(address)) {
+                staleAddresses.Add(address);
+            }
+        }
+
+        foreach (var address in staleAddresses) {
+            _addressBindings.Remove(address);
+        }
+    }
+
+    private bool TryAcceptHandledPlayer(nint address, IPlayerCharacter player)
+    {
+        var stableKey = GetStablePlayerKey(player);
+        var displayName = player.Name?.TextValue ?? string.Empty;
+
+        if (!_addressBindings.TryGetValue(address, out var binding)) {
+            _addressBindings[address] = new AddressBinding {
+                GameObjectId = player.GameObjectId,
+                StableKey = stableKey,
+                DisplayName = displayName,
+            };
+            return true;
+        }
+
+        if (string.Equals(binding.StableKey, stableKey, StringComparison.Ordinal)) {
+            binding.GameObjectId = player.GameObjectId;
+            binding.DisplayName = displayName;
+            binding.IsQuarantined = false;
+            return true;
+        }
+
+        if (!binding.IsQuarantined) {
+            binding.IsQuarantined = true;
+            _logger.Warning(
+                "Ignoring reused Lightless handled address 0x{Address:X}: previously matched {PreviousPlayer}, now points to {CurrentPlayer}",
+                (long)address,
+                binding.DisplayName,
+                displayName
+            );
+        }
+
+        return false;
+    }
+
+    private static string GetStablePlayerKey(IPlayerCharacter player)
+    {
+        var name = player.Name?.TextValue ?? string.Empty;
+        uint homeWorldId = 0;
+
+        try {
+            homeWorldId = player.HomeWorld.RowId;
+        }
+        catch {
+            // Home world can be unavailable while the object is being rebuilt.
+        }
+
+        return $"{name}@{homeWorldId}";
     }
 
     public string GetPlayerUid(ulong objectId)
@@ -164,6 +254,7 @@ internal sealed class MareIpcService : IDisposable
 
     public void Dispose()
     {
+        _addressBindings.Clear();
         // IPC subscribers are managed by Dalamud, no need to dispose them
     }
 } 

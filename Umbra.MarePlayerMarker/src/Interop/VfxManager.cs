@@ -1,97 +1,71 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Text;
 using Dalamud.Game;
-using Dalamud.Game.ClientState.Objects.Types;
 using Dalamud.Hooking;
 using Dalamud.Plugin.Services;
-using FFXIVClientStructs.FFXIV.Client.Game.Object;
 using Umbra.Common;
 
-namespace Umbra.CounterSpyPlugin.Interop;
+namespace Umbra.MarePlayerMarker.Interop;
 
 [Service]
-internal unsafe class VfxManager : IDisposable
+internal sealed unsafe class VfxManager : IDisposable
 {
-    public const string ActorVfxCreateSig =
+    private const string ActorVfxCreateSig =
         "40 53 55 56 57 48 81 EC ?? ?? ?? ?? 0F 29 B4 24 ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 84 24 ?? ?? ?? ?? 0F B6 AC 24 ?? ?? ?? ?? 0F 28 F3 49 8B F8";
 
-    public const string ActorVfxRemoveSig = "0F 11 48 10 48 8D 05";
+    private const string ActorVfxRemoveSig = "0F 11 48 10 48 8D 05";
 
-    public delegate IntPtr ActorVfxCreateDelegate(
-        string path, IntPtr a2, IntPtr a3, float a4, char a5, ushort a6, char a7
-    );
+    private readonly delegate* unmanaged<byte*, nint, nint, float, byte, ushort, byte, nint> _actorVfxCreate;
 
-    public ActorVfxCreateDelegate ActorVfxCreate;
+    private delegate nint ActorVfxRemoveDelegate(nint vfx, byte freeMemory);
 
-    public delegate IntPtr ActorVfxRemoveDelegate(IntPtr vfx, char a2);
+    private readonly Hook<ActorVfxRemoveDelegate>? _actorVfxRemoveHook;
+    private readonly IObjectTable _objectTable;
 
-    public ActorVfxRemoveDelegate ActorVfxRemove;
+    private readonly object _sync = new();
+    private readonly HashSet<nint> _ownedVfx = [];
+    private volatile int _ownedCount;
 
-    // ======== ACTOR HOOKS =============
-    public Hook<ActorVfxCreateDelegate>? ActorVfxCreateHook { get; private set; }
+    public event Action<nint>? OnVfxDestroyed;
 
-    public Hook<ActorVfxRemoveDelegate>? ActorVfxRemoveHook { get; private set; }
-
-    private readonly List<nint> _vfxActors = [];
-
-    public VfxManager(IGameInteropProvider interop, ISigScanner sigScanner)
+    public VfxManager(IGameInteropProvider interop, ISigScanner sigScanner, IObjectTable objectTable)
     {
-        nint actorVfxCreateAddress     = sigScanner.ScanText(ActorVfxCreateSig);
-        nint actorVfxRemoveAddressTemp = sigScanner.ScanText(ActorVfxRemoveSig) + 7;
+        _objectTable = objectTable;
 
-        nint actorVfxRemoveAddress =
-            Marshal.ReadIntPtr(actorVfxRemoveAddressTemp + Marshal.ReadInt32(actorVfxRemoveAddressTemp) + 4);
+        _actorVfxCreate = (delegate* unmanaged<byte*, nint, nint, float, byte, ushort, byte, nint>)
+            sigScanner.ScanText(ActorVfxCreateSig);
 
-        ActorVfxCreate = Marshal.GetDelegateForFunctionPointer<ActorVfxCreateDelegate>(actorVfxCreateAddress);
-        ActorVfxRemove = Marshal.GetDelegateForFunctionPointer<ActorVfxRemoveDelegate>(actorVfxRemoveAddress);
+        nint removeTemp = sigScanner.ScanText(ActorVfxRemoveSig) + 7;
+        nint removeAddr = Marshal.ReadIntPtr(removeTemp + Marshal.ReadInt32(removeTemp) + 4);
 
-        ActorVfxCreateHook = interop.HookFromAddress<ActorVfxCreateDelegate>(actorVfxCreateAddress, ActorVfxNewDetour);
-
-        ActorVfxRemoveHook =
-            interop.HookFromAddress<ActorVfxRemoveDelegate>(actorVfxRemoveAddress, ActorVfxRemoveDetour);
-
-        ActorVfxCreateHook?.Enable();
-        ActorVfxRemoveHook?.Enable();
+        _actorVfxRemoveHook = interop.HookFromAddress<ActorVfxRemoveDelegate>(removeAddr, ActorVfxRemoveDetour);
+        _actorVfxRemoveHook.Enable();
     }
 
-    public void Dispose()
+    public nint PlayVfx(string path, ulong gameObjectId)
     {
-        if (ActorVfxRemoveHook != null && !ActorVfxRemoveHook.IsDisposed)
-        {
-            foreach (nint ptr in _vfxActors) {
-                ActorVfxRemoveHook.Original(ptr, (char)0);
+        if (_actorVfxCreate == null || _actorVfxRemoveHook == null || _actorVfxRemoveHook.IsDisposed) return 0;
+        if (string.IsNullOrEmpty(path) || path.Length >= 120) return 0;
+
+        var obj = _objectTable.SearchById(gameObjectId);
+        if (obj == null || !obj.IsValid() || obj.Address == 0) return 0;
+
+        Span<byte> pathBytes = stackalloc byte[128];
+        int written = Encoding.ASCII.GetBytes(path.AsSpan(), pathBytes[..127]);
+        pathBytes[written] = 0;
+
+        nint ptr;
+        fixed (byte* pPath = pathBytes) {
+            ptr = _actorVfxCreate(pPath, obj.Address, obj.Address, -1f, 0, 0, 0);
+        }
+
+        if (ptr != 0) {
+            lock (_sync) {
+                _ownedVfx.Add(ptr);
+                _ownedCount = _ownedVfx.Count;
             }
-        }
-
-        _vfxActors.Clear();
-
-        if (ActorVfxCreateHook != null && !ActorVfxCreateHook.IsDisposed)
-        {
-            ActorVfxCreateHook.Dispose();
-        }
-        
-        if (ActorVfxRemoveHook != null && !ActorVfxRemoveHook.IsDisposed)
-        {
-            ActorVfxRemoveHook.Dispose();
-        }
-    }
-
-    public IntPtr PlayVfx(string path, IGameObject obj)
-    {
-        if (ActorVfxCreateHook == null || ActorVfxCreateHook.IsDisposed) return 0;
-
-        var go = GameObjectManager.Instance()->Objects.GetObjectByGameObjectId(obj.GameObjectId);
-
-        if (go == null) {
-            return 0;
-        }
-
-        nint actor = Framework.Service<IObjectTable>().GetObjectAddress(obj.ObjectIndex);
-        nint ptr   = ActorVfxCreateHook.Original(path, actor, actor, -1, (char)0, 0, (char)0);
-
-        if (ptr > 0) {
-            _vfxActors.Add(ptr);
         }
 
         return ptr;
@@ -99,23 +73,55 @@ internal unsafe class VfxManager : IDisposable
 
     public void RemoveVfx(nint ptr)
     {
-        if (ActorVfxRemoveHook == null || ActorVfxRemoveHook.IsDisposed) return;
+        if (_actorVfxRemoveHook == null || _actorVfxRemoveHook.IsDisposed || ptr == 0) return;
 
-        ActorVfxRemoveHook.Original(ptr, (char)0);
-        _vfxActors.Remove(ptr);
+        bool shouldRemove;
+        lock (_sync) {
+            shouldRemove = _ownedVfx.Remove(ptr);
+            _ownedCount = _ownedVfx.Count;
+        }
+
+        if (shouldRemove) {
+            _actorVfxRemoveHook.Original(ptr, 1);
+        }
     }
 
-    private IntPtr ActorVfxNewDetour(string path, IntPtr a2, IntPtr a3, float a4, char a5, ushort a6, char a7)
+    private nint ActorVfxRemoveDetour(nint vfx, byte freeMemory)
     {
-        if (ActorVfxCreateHook == null || ActorVfxCreateHook.IsDisposed) return 0;
+        if (_ownedCount > 0 && vfx != 0) {
+            bool removed;
+            lock (_sync) {
+                removed = _ownedVfx.Remove(vfx);
+                _ownedCount = _ownedVfx.Count;
+            }
 
-        IntPtr vfx = ActorVfxCreateHook.Original(path, a2, a3, a4, a5, a6, a7);
+            if (removed) {
+                try { OnVfxDestroyed?.Invoke(vfx); } catch { }
+            }
+        }
 
-        return vfx;
+        return _actorVfxRemoveHook != null && !_actorVfxRemoveHook.IsDisposed
+            ? _actorVfxRemoveHook.Original(vfx, freeMemory)
+            : 0;
     }
 
-    private IntPtr ActorVfxRemoveDetour(IntPtr vfx, char a2)
+    public void Dispose()
     {
-        return ActorVfxRemoveHook == null || ActorVfxRemoveHook.IsDisposed ? 0 : ActorVfxRemoveHook.Original(vfx, a2);
+        nint[] remaining;
+        lock (_sync) {
+            remaining = [.. _ownedVfx];
+            _ownedVfx.Clear();
+            _ownedCount = 0;
+        }
+
+        if (_actorVfxRemoveHook != null && !_actorVfxRemoveHook.IsDisposed) {
+            foreach (nint ptr in remaining) {
+                if (ptr != 0) {
+                    _actorVfxRemoveHook.Original(ptr, 1);
+                }
+            }
+
+            _actorVfxRemoveHook.Dispose();
+        }
     }
 }

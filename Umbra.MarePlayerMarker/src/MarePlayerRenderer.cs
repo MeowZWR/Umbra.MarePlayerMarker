@@ -1,23 +1,34 @@
 using System;
 using System.Collections.Generic;
-using Dalamud.Game.ClientState.Objects.Types;
-using FFXIVClientStructs.FFXIV.Client.Game.Object;
+using Dalamud.Plugin.Services;
 using Umbra.Common;
-using Umbra.CounterSpyPlugin.Interop;
+using Umbra.MarePlayerMarker.Interop;
 
 namespace Umbra.MarePlayerMarker;
 
 [Service]
 internal sealed class MarePlayerRenderer : IDisposable
 {
-    private readonly VfxManager _vfx;
-    private readonly Dictionary<ulong, nint> _vfxList = [];
-    private string _lastVfxId = "";
-    private string _currentVfxId = "";
+    private const int MaxConcurrentVfx = 15;
 
-    public MarePlayerRenderer(VfxManager vfx)
+    private readonly MarePlayerRepository _repository;
+    private readonly VfxManager _vfx;
+    private readonly IObjectTable _objectTable;
+
+    private readonly object _sync = new();
+    private readonly Dictionary<ulong, nint> _vfxByObjectId = [];
+    private readonly Dictionary<nint, ulong> _objectIdByVfx = [];
+    private readonly List<(ulong Id, nint Ptr)> _cleanupBuffer = [];
+
+    private string _currentVfxId = "";
+    private string _lastVfxId = "";
+
+    public MarePlayerRenderer(MarePlayerRepository repository, VfxManager vfx, IObjectTable objectTable)
     {
+        _repository = repository;
         _vfx = vfx;
+        _objectTable = objectTable;
+        _vfx.OnVfxDestroyed += HandleGameDestroyedVfx;
     }
 
     public void SetVfxId(string vfxId)
@@ -25,54 +36,88 @@ internal sealed class MarePlayerRenderer : IDisposable
         _currentVfxId = vfxId;
     }
 
-    [OnDraw]
-    private void OnDraw()
+    private void HandleGameDestroyedVfx(nint ptr)
     {
-        if (string.IsNullOrEmpty(_currentVfxId)) return;
-
-        var repository = Framework.Service<MarePlayerRepository>();
-        foreach (var obj in repository.GetSyncedPlayers()) {
-            if (!_vfxList.ContainsKey(obj.GameObjectId)) {
-                SpawnVfx(obj);
+        lock (_sync) {
+            if (_objectIdByVfx.Remove(ptr, out ulong objId)) {
+                _vfxByObjectId.Remove(objId);
             }
         }
     }
 
     [OnTick]
-    private unsafe void OnTick()
+    private void OnTick()
     {
-        foreach ((ulong id, nint ptr) in _vfxList) {
-            var s = (VfxStruct*)ptr;
-            if (s == null) continue;
+        string currentVfxId = _currentVfxId;
+        bool validVfxPath = !string.IsNullOrEmpty(currentVfxId)
+            && currentVfxId.StartsWith("vfx/common/eff/", StringComparison.Ordinal);
 
-            var obj = (GameObject*)GameObjectManager.Instance()->Objects.GetObjectByGameObjectId(id);
-            if (obj == null || string.IsNullOrEmpty(_currentVfxId) || _currentVfxId != _lastVfxId) {
-                _vfx.RemoveVfx(ptr);
-                _vfxList.Remove(id);
-                continue;
+        _cleanupBuffer.Clear();
+        lock (_sync) {
+            foreach (var kv in _vfxByObjectId) {
+                _cleanupBuffer.Add((kv.Key, kv.Value));
             }
         }
 
-        _lastVfxId = _currentVfxId;
+        if (_cleanupBuffer.Count == 0 && !validVfxPath) {
+            _lastVfxId = currentVfxId;
+            return;
+        }
+
+        if (_cleanupBuffer.Count > 0) {
+            bool vfxChanged = !validVfxPath || currentVfxId != _lastVfxId;
+
+            foreach (var (id, ptr) in _cleanupBuffer) {
+                if (ptr == 0) {
+                    RemoveTracking(id, 0);
+                    continue;
+                }
+
+                var liveObj = _objectTable.SearchById(id);
+                bool stillValid = liveObj != null && liveObj.IsValid() && !liveObj.IsDead;
+
+                if (vfxChanged || !stillValid || !_repository.IsPlayerSynced(id)) {
+                    RemoveTracking(id, ptr);
+                    _vfx.RemoveVfx(ptr);
+                }
+            }
+        }
+
+        _lastVfxId = currentVfxId;
+        if (!validVfxPath) return;
+
+        foreach (var target in _repository.GetSyncedPlayers()) {
+            lock (_sync) {
+                if (_vfxByObjectId.Count >= MaxConcurrentVfx) break;
+                if (_vfxByObjectId.ContainsKey(target.GameObjectId)) continue;
+            }
+
+            nint ptr = _vfx.PlayVfx(currentVfxId, target.GameObjectId);
+            if (ptr != 0) {
+                lock (_sync) {
+                    _vfxByObjectId[target.GameObjectId] = ptr;
+                    _objectIdByVfx[ptr] = target.GameObjectId;
+                }
+            }
+        }
     }
 
-    private void SpawnVfx(IGameObject player)
+    private void RemoveTracking(ulong id, nint ptr)
     {
-        if (_vfxList.ContainsKey(player.GameObjectId)) return;
-        if (false == _currentVfxId.StartsWith("vfx/common/eff/")) return;
-
-        nint ptr = _vfx.PlayVfx(_currentVfxId, player);
-        if (ptr == 0) return;
-
-        _vfxList[player.GameObjectId] = ptr;
+        lock (_sync) {
+            _vfxByObjectId.Remove(id);
+            if (ptr != 0) {
+                _objectIdByVfx.Remove(ptr);
+            }
+        }
     }
 
     public void Dispose()
     {
-        foreach (var ptr in _vfxList.Values)
-        {
-            _vfx.RemoveVfx(ptr);
+        _vfx.OnVfxDestroyed -= HandleGameDestroyedVfx;
+        lock (_sync) {
+            _vfxByObjectId.Clear();
+            _objectIdByVfx.Clear();
         }
-        _vfxList.Clear();
     }
-} 
+}

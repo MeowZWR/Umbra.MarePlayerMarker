@@ -24,6 +24,7 @@ internal sealed class MarePlayerMarker(
     private readonly Dictionary<ulong, Vector3> _markerPositions = [];
     private readonly List<string> _usedMarkerIds = [];
     private bool _hasActiveMarkers;
+    private bool _isInitialized;
 
     public override string Id          => "Umbra_MarePlayerMarker";
     public override string Name        => LocalizationManager.GetText("Marker.Name");
@@ -52,8 +53,46 @@ internal sealed class MarePlayerMarker(
         return result;
     }
 
+    private static Dictionary<string, string> BuildVfxOptions() => new() {
+        { DefaultVfxId,                              LocalizationManager.GetText("Vfx.Tsukuyomi.White3") },
+        { "vfx/common/eff/m0487_w6_mark0h.avfx",     LocalizationManager.GetText("Vfx.Tsukuyomi.White6") },
+        { "vfx/common/eff/m0487_w10_mark0h.avfx",    LocalizationManager.GetText("Vfx.Tsukuyomi.White10") },
+        { "vfx/common/eff/m0487_b3_mark0h.avfx",     LocalizationManager.GetText("Vfx.Tsukuyomi.Black3") },
+        { "vfx/common/eff/m0487_b6_mark0h.avfx",     LocalizationManager.GetText("Vfx.Tsukuyomi.Black6") },
+        { "vfx/common/eff/m0487_b10_mark0h.avfx",    LocalizationManager.GetText("Vfx.Tsukuyomi.Black10") },
+        { "vfx/common/eff/cmrz_castx1c.avfx",        LocalizationManager.GetText("Vfx.Basic.Light") },
+        { "vfx/common/eff/levitate0f.avfx",          LocalizationManager.GetText("Vfx.Basic.Levitate") },
+        { "vfx/common/eff/dk10ht_cha0h.avfx",        LocalizationManager.GetText("Vfx.Basic.Admirer") },
+        { "vfx/common/eff/dkst_evt01f.avfx",         LocalizationManager.GetText("Vfx.Surround.Mark1") },
+        { "vfx/common/eff/x6fa_stlp01_c0a1.avfx",    LocalizationManager.GetText("Vfx.Surround.Mark2") },
+        { "vfx/common/eff/x6fa_stlp02_c0a1.avfx",    LocalizationManager.GetText("Vfx.Surround.Mark3") },
+        { "vfx/common/eff/m7105_stlp02_c0k1.avfx",   LocalizationManager.GetText("Vfx.Surround.Large") },
+        { "vfx/common/eff/m0328sp10st0f.avfx",       LocalizationManager.GetText("Vfx.Surround.RotatingSphere") },
+        { "vfx/common/eff/z6r1_b3_stlp05_c0t1.avfx", LocalizationManager.GetText("Vfx.Special.PrismaticCage") },
+        { "vfx/common/eff/dk10ht_sdb0c.avfx",        LocalizationManager.GetText("Vfx.Special.Hands") },
+        { "vfx/common/eff/dkst_over_p0f.avfx",       LocalizationManager.GetText("Vfx.Special.BlueAura") },
+        { "vfx/common/eff/st_akama_kega0j.avfx",     LocalizationManager.GetText("Vfx.Special.RedVortex") },
+        { "vfx/common/eff/n4g8_stlp_shlight1v.avfx", LocalizationManager.GetText("Vfx.Mark.HolyBombardment") }
+    };
+
     public override List<IMarkerConfigVariable> GetConfigVariables()
     {
+        var vfxOptions = BuildVfxOptions();
+
+        // Workaround for Umbra's SettingsWindowMarkerSettingsModule passing
+        // selectMarkerConfigVariable.Value directly into SelectNode.Value while
+        // SelectNode.Choices is populated from Options.Values (display labels).
+        // During Setup() (_isInitialized == false), DefaultValue must be the key
+        // (DefaultVfxId); after Setup(), GetConfigVariables() is called by the
+        // settings UI, so we supply the current option's display label instead.
+        string vfxDefaultValue = DefaultVfxId;
+        if (_isInitialized) {
+            string currentKey = GetConfigValue<string>("VfxId");
+            vfxDefaultValue = vfxOptions.TryGetValue(currentKey, out var label)
+                ? label
+                : vfxOptions[DefaultVfxId];
+        }
+
         return [
             ..DefaultStateConfigVariables,
             new BooleanMarkerConfigVariable(
@@ -102,28 +141,9 @@ internal sealed class MarePlayerMarker(
                 "VfxId",
                 LocalizationManager.GetText("Marker.Config.VfxId.Name"),
                 LocalizationManager.GetText("Marker.Config.VfxId.Description"),
-                DefaultVfxId,
-                new() {
-                    { DefaultVfxId,                                 LocalizationManager.GetText("Vfx.Tsukuyomi.White3") },
-                    { "vfx/common/eff/m0487_w6_mark0h.avfx",        LocalizationManager.GetText("Vfx.Tsukuyomi.White6") },
-                    { "vfx/common/eff/m0487_w10_mark0h.avfx",       LocalizationManager.GetText("Vfx.Tsukuyomi.White10") },
-                    { "vfx/common/eff/m0487_b3_mark0h.avfx",        LocalizationManager.GetText("Vfx.Tsukuyomi.Black3") },
-                    { "vfx/common/eff/m0487_b6_mark0h.avfx",        LocalizationManager.GetText("Vfx.Tsukuyomi.Black6") },
-                    { "vfx/common/eff/m0487_b10_mark0h.avfx",       LocalizationManager.GetText("Vfx.Tsukuyomi.Black10") },
-                    { "vfx/common/eff/cmrz_castx1c.avfx",           LocalizationManager.GetText("Vfx.Basic.Light") },
-                    { "vfx/common/eff/levitate0f.avfx",             LocalizationManager.GetText("Vfx.Basic.Levitate") },
-                    { "vfx/common/eff/dk10ht_cha0h.avfx",           LocalizationManager.GetText("Vfx.Basic.Admirer") },
-                    { "vfx/common/eff/dkst_evt01f.avfx",            LocalizationManager.GetText("Vfx.Surround.Mark1") },
-                    { "vfx/common/eff/x6fa_stlp01_c0a1.avfx",       LocalizationManager.GetText("Vfx.Surround.Mark2") },
-                    { "vfx/common/eff/x6fa_stlp02_c0a1.avfx",       LocalizationManager.GetText("Vfx.Surround.Mark3") },
-                    { "vfx/common/eff/m7105_stlp02_c0k1.avfx",      LocalizationManager.GetText("Vfx.Surround.Large") },
-                    { "vfx/common/eff/m0328sp10st0f.avfx",          LocalizationManager.GetText("Vfx.Surround.RotatingSphere") },
-                    { "vfx/common/eff/z6r1_b3_stlp05_c0t1.avfx",    LocalizationManager.GetText("Vfx.Special.PrismaticCage") },
-                    { "vfx/common/eff/dk10ht_sdb0c.avfx",           LocalizationManager.GetText("Vfx.Special.Hands") },
-                    { "vfx/common/eff/dkst_over_p0f.avfx",          LocalizationManager.GetText("Vfx.Special.BlueAura") },
-                    { "vfx/common/eff/st_akama_kega0j.avfx",        LocalizationManager.GetText("Vfx.Special.RedVortex") },
-                    { "vfx/common/eff/n4g8_stlp_shlight1v.avfx",    LocalizationManager.GetText("Vfx.Mark.HolyBombardment") }
-                }
+                vfxDefaultValue,
+                vfxOptions,
+                allowCustom: true
             ),
             new IntegerMarkerConfigVariable(
                 "IconId",
@@ -168,10 +188,12 @@ internal sealed class MarePlayerMarker(
 
     protected override void OnInitialized()
     {
+        var vfxOptions = BuildVfxOptions();
         string current = GetConfigValue<string>("VfxId");
-        if (string.IsNullOrEmpty(current) || !current.StartsWith("vfx/common/eff/", StringComparison.Ordinal)) {
+        if (string.IsNullOrEmpty(current) || !vfxOptions.ContainsKey(current)) {
             SetConfigValue("VfxId", DefaultVfxId);
         }
+        _isInitialized = true;
     }
 
     [OnTick]
